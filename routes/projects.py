@@ -43,6 +43,9 @@ def get_projects(clerk_id: str = Depends(get_current_user)):
 @router.post("/api/projects")
 def create_project(project: ProjectCreate, clerk_id: str = Depends(get_current_user)):
     try:
+        # Ensure user exists in our database before inserting project (preventing FK constraint failure)
+        supabase.table("users").upsert({"clerk_id": clerk_id}, on_conflict="clerk_id").execute()
+
         # Insert new project to supabase
         project_result = supabase.table("projects").insert({
             "name": project.name,
