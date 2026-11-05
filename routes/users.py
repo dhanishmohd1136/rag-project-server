@@ -1,7 +1,5 @@
-from fastapi import APIRouter,FastAPI,HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException
 from database import supabase
-
 
 router = APIRouter(
     tags=['users']
@@ -12,6 +10,7 @@ async def clerk_webhook(webhook_data: dict):
     try:
         # Get the event type and user data from Clerk
         event_type = webhook_data.get("type")
+        clerk_id = None
 
         if event_type == "user.created":
             user_data = webhook_data.get("data", {})
