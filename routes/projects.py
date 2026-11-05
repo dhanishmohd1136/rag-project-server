@@ -13,6 +13,20 @@ class ProjectCreate(BaseModel):
     description: str = ""
 
 
+class ProjectSettings(BaseModel):
+    embedding_model: str
+    rag_strategy: str
+    agent_type: str
+    chunks_per_search: int
+    final_context_size: int
+    similarity_threshold: float
+    number_of_queries: int
+    reranking_enabled: bool
+    reranking_model: str
+    vector_weight: float
+    keyword_weight: float
+
+
 @router.get("/api/projects")
 def get_projects(clerk_id: str = Depends(get_current_user)):
     try:
@@ -96,60 +110,93 @@ def delete_project(project_id: str, clerk_id: str = Depends(get_current_user)):
 
 
 
-@router.get('/api/projects/{projectId}')
+@router.get('/api/projects/{project_id}')
 async def get_project(
-    project_id :str,
-    clerk_id : str = Depends(get_current_user)
+    project_id: str,
+    clerk_id: str = Depends(get_current_user)
 ):
     try:
-        result = supabase.table("projects").select("*").eq("id",project_id).eq("clerk_id",clerk_id).execute()
+        result = supabase.table("projects").select("*").eq("id", project_id).eq("clerk_id", clerk_id).execute()
 
         if not result.data:
-            raise HTTPException(status_code=404, detail="Project not found ")
+            raise HTTPException(status_code=404, detail="Project not found")
 
         return {
-            "message":"project retrived successfully",
-            "data":result.data[0]
+            "message": "Project retrieved successfully",
+            "data": result.data[0]
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get the project: {str(e)}")
 
 
 
-@router.get('/api/projects/{projectId}/chats')
+@router.get('/api/projects/{project_id}/chats')
 async def get_project_chats(
-    project_id :str,
-    clerk_id : str = Depends(get_current_user)
+    project_id: str,
+    clerk_id: str = Depends(get_current_user)
 ):
     try:
-        result = supabase.table("chats").select("*").eq("project_id",project_id).eq("clerk_id",clerk_id).order("created_at",desc=True).execute()
-
-        if not result.data:
-            raise HTTPException(status_code=404, detail="Project not found ")
+        result = supabase.table("chats").select("*").eq("project_id", project_id).eq("clerk_id", clerk_id).order("created_at", desc=True).execute()
 
         return {
-            "message":"project retrived successfully",
-            "data":result.data or []
+            "message": "Project chats retrieved successfully",
+            "data": result.data or []
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get the project: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to get the project chats: {str(e)}")
 
 
 
-@router.get('/api/projects/{projectId}/settings')
+@router.get('/api/projects/{project_id}/settings')
 async def get_project_settings(
-    project_id :str,
-    clerk_id : str = Depends(get_current_user)
+    project_id: str,
+    clerk_id: str = Depends(get_current_user)
 ):
     try:
-        settings_result = supabase.table("project_settings").select("*").eq("project_id",project_id).execute()
+        # Verify the project exists and belongs to the user
+        project_result = supabase.table("projects").select("id").eq("id", project_id).eq("clerk_id", clerk_id).execute()
+
+        if not project_result.data:
+            raise HTTPException(status_code=404, detail="Project not found or access denied")
+
+        settings_result = supabase.table("project_settings").select("*").eq("project_id", project_id).execute()
 
         if not settings_result.data:
-            raise HTTPException(status_code=404, detail="Project  Settings not found ")
+            raise HTTPException(status_code=404, detail="Project settings not found")
             
         return {
-            "message":"project settings retrived successfully",
-             "data":settings_result.data[0]
+            "message": "Project settings retrieved successfully",
+            "data": settings_result.data[0]
         }
     except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to get the project settings: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to get the project settings: {str(e)}")
+
+
+@router.put("/api/projects/{project_id}/settings")
+async def update_project_settings(
+    project_id : str,
+    settings:ProjectSettings,
+    clerk_id : str = Depends(get_current_user)
+    
+):
+    try : 
+        # first verify the project exists and belongs to the user 
+        project_result = supabase.table("projects").select("id").eq("id",project_id).eq('clerk_id',clerk_id).execute()
+
+        if not project_result.data:
+            raise HTTPException(status_code=404, detail="Project  Settings not found  or acess denied ")
+
+        # perform the update
+        result = supabase.table("project_settings").update(settings.model_dump()).eq("project_id",project_id).execute()
+
+        if not result.data:
+            raise HTTPException(status_code=404, detail="Project  Settings not found")
+
+        return {
+            "message":"project_data saved successfully",
+            "data":result.data[0]
+        }
+
+    except Exception as e:
+                raise HTTPException(status_code=500, detail=f"Failed to update the project settings: {str(e)}")       
+
