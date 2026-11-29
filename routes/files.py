@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from database import supabase, s3_client, BUCKET_NAME
 from auth import get_current_user
 import uuid
-from tasks import process_document, process_documet
+from tasks import process_document
 
 router = APIRouter(
     tags=["files"]
@@ -188,3 +188,49 @@ async def add_website_urls(
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to add Url: {str(e)}")
+
+@router.get("/api/projects/{project_id}/files/{file_id}/chunks")
+async def get_document_chunks(
+    project_id: str,
+    file_id: str,
+    clerk_id: str = Depends(get_current_user)
+):
+    try:
+        project_result = supabase.table('projects').select('id').eq(
+            'id', project_id
+        ).eq('clerk_id', clerk_id).execute()
+
+        if not project_result.data:
+            raise HTTPException(
+                status_code=404,
+                detail="Project not found or access denied"
+            )
+
+        doc_result = supabase.table('project_documents').select('id').eq(
+            'id', file_id
+        ).eq('project_id', project_id).execute()
+
+        if not doc_result.data:
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found"
+            )
+
+        chunks_result = supabase.table('document_chunks').select(
+            '*'
+        ).eq('document_id', file_id).order('chunk_index').execute()
+
+        return {
+            "message": "Document chunks retrieved successfully",
+            "data": chunks_result.data or []
+        }
+
+    except HTTPException as e:
+        raise e
+
+    except Exception as e:
+        print(f"ERROR getting chunks: {str(e)}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to get document chunks: {str(e)}"
+        )
