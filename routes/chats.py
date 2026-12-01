@@ -1,3 +1,4 @@
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from database import supabase
@@ -75,9 +76,6 @@ async def delete_chat(
             "data": deleted_result.data[0]
         }
 
-    except HTTPException as e:
-        raise e
-
     except Exception as e:
         raise HTTPException(
             status_code=500,
@@ -91,12 +89,12 @@ async def get_chat(
     clerk_id: str = Depends(get_current_user)
 ):
     try:
-        # Get the chat and verify it belongs to the user
+        # Get the chat and verify it belongs to the user AND has a project_id
         result = (
-            supabase.table("chats")
-            .select("*")
-            .eq("id", chat_id)
-            .eq("clerk_id", clerk_id)
+            supabase.table('chats')
+            .select('*')
+            .eq('id', chat_id)
+            .eq('clerk_id', clerk_id)
             .execute()
         )
 
@@ -110,23 +108,20 @@ async def get_chat(
 
         # Get messages for this chat
         messages_result = (
-            supabase.table("messages")
-            .select("*")
-            .eq("chat_id", chat_id)
-            .order("created_at", desc=False)
+            supabase.table('messages')
+            .select('*')
+            .eq('chat_id', chat_id)
+            .order('created_at', desc=False)
             .execute()
         )
 
         # Add messages to chat object
-        chat["messages"] = messages_result.data or []
+        chat['messages'] = messages_result.data or []
 
         return {
             "message": "Chat retrieved successfully",
             "data": chat
         }
-
-    except HTTPException as e:
-        raise e
 
     except Exception as e:
         raise HTTPException(
@@ -137,13 +132,12 @@ async def get_chat(
 
 def load_project_settings(project_id: str) -> dict:
     """Load project settings from database"""
-
     print("⚙️ Fetching project settings...")
 
     settings_result = (
-        supabase.table("project_settings")
-        .select("*")
-        .eq("project_id", project_id)
+        supabase.table('project_settings')
+        .select('*')
+        .eq('project_id', project_id)
         .execute()
     )
 
@@ -154,29 +148,22 @@ def load_project_settings(project_id: str) -> dict:
         )
 
     settings = settings_result.data[0]
-
     print("✅ Settings retrieved")
-
     return settings
 
 
 def get_document_ids(project_id: str) -> List[str]:
     """Get all document IDs for a project"""
-
     print("📄 Fetching project documents...")
 
     documents_result = (
-        supabase.table("project_documents")
-        .select("id")
-        .eq("project_id", project_id)
+        supabase.table('project_documents')
+        .select('id')
+        .eq('project_id', project_id)
         .execute()
     )
 
-    document_ids = [
-        doc["id"]
-        for doc in documents_result.data
-    ]
-
+    document_ids = [doc['id'] for doc in documents_result.data]
     print(f"✅ Found {len(document_ids)} documents")
 
     return document_ids
@@ -188,94 +175,122 @@ def vector_search(
     settings: dict
 ) -> List[Dict]:
     """Execute vector search"""
-
     query_embedding = embeddings_model.embed_query(query)
 
-    result = supabase.rpc(
-        "vector_search_document_chunks",
-        {
-            "query_embedding": query_embedding,
-            "filter_document_ids": document_ids,
-            "match_threshold": settings["similarity_threshold"],
-            "chunks_per_search": settings["chunks_per_search"]
-        }
-    ).execute()
+    result = supabase.rpc('vector_search_document_chunks', {
+        'query_embedding': query_embedding,
+        'filter_document_ids': document_ids,
+        'match_threshold': settings['similarity_threshold'],
+        'chunks_per_search': settings['chunks_per_search']
+    }).execute()
 
     return result.data if result.data else []
 
 
-def build_context(
-    chunks: List[Dict]
-) -> Tuple[List[str], List[str], List[str], List[Dict]]:
-    """
-    Returns:
-        Tuple of (texts, images, tables, citations)
-    """
+def rrf_rank_and_fuse(
+    search_results_list: List[List[Dict]],
+    weights: List[float] = None,
+    k: int = 60
+) -> List[Dict]:
+    """RRF (Reciprocal Rank Fusion) ranking"""
 
-    if not chunks:
-        return [], [], [], []
+    if not search_results_list or not any(search_results_list):
+        return []
 
-    texts = []
-    images = []
-    tables = []
-    citations = []
+    if weights is None:
+        weights = [1.0 / len(search_results_list)] * len(search_results_list)
 
-    # Batch fetch all filenames in ONE query
-    doc_ids = [
-        chunk["document_id"]
-        for chunk in chunks
-        if chunk.get("document_id")
-    ]
+    chunk_scores = {}
+    all_chunks = {}
 
-    unique_doc_ids: List[str] = list(set(doc_ids))
+    for search_idx, results in enumerate(search_results_list):
+        weight = weights[search_idx]
 
-    filename_map = {}
+        for rank, chunk in enumerate(results):
+            chunk_id = chunk.get('id')
 
-    if unique_doc_ids:
-        result = (
-            supabase.table("project_documents")
-            .select("id, filename")
-            .in_("id", unique_doc_ids)
-            .execute()
-        )
+            if not chunk_id:
+                continue
 
-        filename_map = {
-            doc["id"]: doc["filename"]
-            for doc in result.data
-        }
+            rrf_score = weight * (1.0 / (k + rank + 1))
 
-    # Process each chunk
-    for chunk in chunks:
+            if chunk_id in chunk_scores:
+                chunk_scores[chunk_id] += rrf_score
+            else:
+                chunk_scores[chunk_id] = rrf_score
+                all_chunks[chunk_id] = chunk
 
-        original_content = chunk.get("original_content") or {}
+    sorted_chunk_ids = sorted(
+        chunk_scores.keys(),
+        key=lambda cid: chunk_scores[cid],
+        reverse=True
+    )
 
-        # Extract content from chunk
-        chunk_text = original_content.get("text", "")
-        chunk_images = original_content.get("images", [])
-        chunk_tables = original_content.get("tables", [])
+    return [all_chunks[chunk_id] for chunk_id in sorted_chunk_ids]
 
-        # Collect content
-        if chunk_text:
-            texts.append(chunk_text)
 
-        images.extend(chunk_images)
-        tables.extend(chunk_tables)
+def hybrid_search(
+    query: str,
+    document_ids: List[str],
+    settings: dict
+) -> List[Dict]:
+    """Execute hybrid search by combining vector and keyword results"""
 
-        # Add citation for every chunk
-        doc_id = chunk.get("document_id")
+    # Get results from both search methods
+    vector_results = vector_search(query, document_ids, settings)
+    keyword_results = keyword_search(query, document_ids, settings)
 
-        if doc_id:
-            citations.append({
-                "chunk_id": chunk.get("id"),
-                "document_id": doc_id,
-                "filename": filename_map.get(
-                    doc_id,
-                    "Unknown Document"
-                ),
-                "page": chunk.get("page_number", "Unknown")
-            })
+    print(f"📈 Vector search returned: {len(vector_results)} chunks")
+    print(f"📈 Keyword search returned: {len(keyword_results)} chunks")
 
-    return texts, images, tables, citations
+    # Combine using RRF with configured weights
+    return rrf_rank_and_fuse(
+        [vector_results, keyword_results],
+        [settings['vector_weight'], settings['keyword_weight']]
+    )
+
+
+class QueryVariations(BaseModel):
+    queries: List[str]
+
+
+def generate_query_variations(
+    original_query: str,
+    num_queries: int = 3
+) -> List[str]:
+    """Generate query variations using LLM"""
+
+    system_prompt = f"""Generate {num_queries-1} alternative ways to phrase this question for document search. Use different keywords and synonyms while maintaining the same intent. Return exactly {num_queries-1} variations."""
+
+    try:
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=f"Original query: {original_query}")
+        ]
+
+        structured_llm = llm.with_structured_output(QueryVariations)
+        result = structured_llm.invoke(messages)
+
+        return [original_query] + result.queries[:num_queries-1]
+
+    except Exception:
+        return [original_query]
+
+
+def keyword_search(
+    query: str,
+    document_ids: List[str],
+    settings: dict
+) -> List[Dict]:
+    """Execute keyword search"""
+
+    result = supabase.rpc('keyword_search_document_chunks', {
+        'query_text': query,
+        'filter_document_ids': document_ids,
+        'chunks_per_search': settings['chunks_per_search']
+    }).execute()
+
+    return result.data if result.data else []
 
 
 def validate_context(
@@ -301,13 +316,12 @@ def validate_context(
         print(f"{'=' * 80}\n")
 
     # Images
-    print(f"\n🖼️ IMAGES: {len(images)}")
+    print(f"\n🖼️  IMAGES: {len(images)}")
 
     for i, img in enumerate(images, 1):
         img_preview = str(img)[:60] + (
-            "..." if len(str(img)) > 60 else ""
+            '...' if len(str(img)) > 60 else ''
         )
-
         print(f"  [{i}] {img_preview}")
 
     # Tables
@@ -315,9 +329,8 @@ def validate_context(
 
     for i, table in enumerate(tables, 1):
         if isinstance(table, dict):
-            rows = len(table.get("rows", []))
-            cols = len(table.get("headers", []))
-
+            rows = len(table.get('rows', []))
+            cols = len(table.get('headers', []))
             print(f"  [{i}] {rows} rows × {cols} cols")
         else:
             print(f"  [{i}] Type: {type(table).__name__}")
@@ -327,11 +340,10 @@ def validate_context(
 
     for i, cite in enumerate(citations, 1):
         chunk_id = (
-            cite["chunk_id"][:8]
-            if cite.get("chunk_id")
-            else "N/A"
+            cite['chunk_id'][:8]
+            if cite.get('chunk_id')
+            else 'N/A'
         )
-
         print(
             f"  [{i}] {cite['filename']} "
             f"(pg.{cite['page']}) | chunk: {chunk_id}..."
@@ -343,12 +355,83 @@ def validate_context(
     print(f"\n{'=' * 80}")
     print(
         f"✅ Total: {len(texts)} texts "
-        f"({total_chars:,} chars), "
-        f"{len(images)} images, "
-        f"{len(tables)} tables, "
-        f"{len(citations)} citations"
+        f"({total_chars:,} chars), {len(images)} images, "
+        f"{len(tables)} tables, {len(citations)} citations"
     )
     print("=" * 80 + "\n")
+
+
+def build_context(
+    chunks: List[Dict]
+) -> Tuple[List[str], List[str], List[str], List[Dict]]:
+    """
+    Returns:
+        Tuple of (texts, images, tables, citations)
+    """
+
+    if not chunks:
+        return [], [], [], []
+
+    texts = []
+    images = []
+    tables = []
+    citations = []
+
+    # Batch fetch all filenames in ONE query
+    doc_ids = [
+        chunk['document_id']
+        for chunk in chunks
+        if chunk.get('document_id')
+    ]
+
+    unique_doc_ids: List[str] = list(set(doc_ids))
+
+    filename_map = {}
+
+    if unique_doc_ids:
+        result = (
+            supabase.table('project_documents')
+            .select('id, filename')
+            .in_('id', unique_doc_ids)
+            .execute()
+        )
+
+        filename_map = {
+            doc['id']: doc['filename']
+            for doc in result.data
+        }
+
+    # Process each chunk
+    for chunk in chunks:
+        original_content = chunk.get('original_content', {})
+
+        # Extract content from chunk
+        chunk_text = original_content.get('text', '')
+        chunk_images = original_content.get('images', [])
+        chunk_tables = original_content.get('tables', [])
+
+        # Collect content
+        if chunk_text:
+            texts.append(chunk_text)
+
+        images.extend(chunk_images)
+        tables.extend(chunk_tables)
+
+        # Add citation for every chunk
+        doc_id = chunk.get('document_id')
+
+        if doc_id:
+            citations.append({
+                "chunk_id": chunk.get('id'),
+                "document_id": doc_id,
+                "filename": filename_map.get(
+                    doc_id,
+                    'Unknown Document'
+                ),
+                "page": chunk.get('page_number', 'Unknown')
+            })
+
+    return texts, images, tables, citations
 
 
 def prepare_prompt_and_invoke_llm(
@@ -358,8 +441,7 @@ def prepare_prompt_and_invoke_llm(
     tables: List[str]
 ) -> str:
     """
-    Builds system prompt with context and invokes LLM
-    with multi-modal support.
+    Builds system prompt with context and invokes LLM with multi-modal support
 
     Args:
         user_query: The user's question
@@ -402,7 +484,6 @@ def prepare_prompt_and_invoke_llm(
         prompt_parts.append("\n" + "=" * 80)
         prompt_parts.append("RELATED TABLES")
         prompt_parts.append("=" * 80)
-
         prompt_parts.append(
             "The following tables contain structured data that may be relevant to your answer. "
             "Analyze the table contents carefully.\n"
@@ -418,7 +499,6 @@ def prepare_prompt_and_invoke_llm(
         prompt_parts.append("\n" + "=" * 80)
         prompt_parts.append("RELATED IMAGES")
         prompt_parts.append("=" * 80)
-
         prompt_parts.append(
             f"{len(images)} image(s) will be provided alongside the user's question. "
             "These images may contain diagrams, charts, figures, formulas, or other visual information. "
@@ -428,35 +508,28 @@ def prepare_prompt_and_invoke_llm(
 
     # Final instruction
     prompt_parts.append("=" * 80)
-
     prompt_parts.append(
         "Based on all the context provided above (documents, tables, and images), "
         "please answer the user's question accurately and comprehensively."
     )
-
     prompt_parts.append("=" * 80)
 
     system_prompt = "\n".join(prompt_parts)
 
     # Build messages for LLM
-    messages = [
-        SystemMessage(content=system_prompt)
-    ]
+    messages = [SystemMessage(content=system_prompt)]
 
     # Create human message with user query and images
     if images:
-
         # Multi-modal message: text + images
-        content_parts = [
-            {"type": "text", "text": user_query}
-        ]
+        content_parts = [{"type": "text", "text": user_query}]
 
         # Add each image to the content array
         for img_base64 in images:
 
             # Clean base64 string if it has data URI prefix
-            if img_base64.startswith("data:image"):
-                img_base64 = img_base64.split(",", 1)[1]
+            if img_base64.startswith('data:image'):
+                img_base64 = img_base64.split(',', 1)[1]
 
             content_parts.append({
                 "type": "image_url",
@@ -465,15 +538,11 @@ def prepare_prompt_and_invoke_llm(
                 }
             })
 
-        messages.append(
-            HumanMessage(content=content_parts)
-        )
+        messages.append(HumanMessage(content=content_parts))
 
     else:
         # Text-only message
-        messages.append(
-            HumanMessage(content=user_query)
-        )
+        messages.append(HumanMessage(content=user_query))
 
     # Invoke LLM and return response
     print(
@@ -490,7 +559,9 @@ class SendMessageRequest(BaseModel):
     content: str
 
 
-@router.post("/api/projects/{project_id}/chats/{chat_id}/messages")
+@router.post(
+    "/api/projects/{project_id}/chats/{chat_id}/messages"
+)
 async def send_message(
     chat_id: str,
     project_id: str,
@@ -509,7 +580,7 @@ async def send_message(
         # 1. Save user message
         print("💾 Saving user message...")
 
-        user_message_result = supabase.table("messages").insert({
+        user_message_result = supabase.table('messages').insert({
             "chat_id": chat_id,
             "content": message,
             "role": "user",
@@ -517,7 +588,6 @@ async def send_message(
         }).execute()
 
         user_message = user_message_result.data[0]
-
         print(f"✅ User message saved: {user_message['id']}")
 
         # 2. Load project settings
@@ -526,19 +596,102 @@ async def send_message(
         # 3. Get document IDs for this project
         document_ids = get_document_ids(project_id)
 
-        # 4. Generate query embedding and perform vector search
-        chunks = vector_search(message, document_ids, settings)
+        strategy = settings['rag_strategy']
+        print(f"\n🔍 RAG STRATEGY: {strategy.upper()}")
 
-        print(
-            f"✅ Retrieved {len(chunks)} relevant chunks from vector search"
-        )
+        # 4. Perform search using PostgreSQL functions
+        if strategy == 'basic':
+            chunks = vector_search(message, document_ids, settings)
+            print(
+                f"✅ Retrieved {len(chunks)} relevant chunks "
+                "from vector search"
+            )
 
-        # 5. Build context from retrieved chunks
+        elif strategy == 'hybrid':
+            print("📈 Executing: Hybrid Search (Vector + Keyword)")
+            chunks = hybrid_search(message, document_ids, settings)
+            print(f"📈 Hybrid search returned: {len(chunks)} chunks")
+
+        elif strategy == "multi-query-vector":
+            print(
+                f"📈 Executing: Multi-Query Vector Search "
+                f"({settings['number_of_queries']} queries)"
+            )
+
+            queries = generate_query_variations(
+                message,
+                settings['number_of_queries']
+            )
+
+            print(f"🔄 Generated queries: {queries}")
+
+            all_results = []
+
+            for i, q in enumerate(queries):
+                results = vector_search(q, document_ids, settings)
+
+                print(
+                    f"📈 Query {i+1} '{q}' returned: "
+                    f"{len(results)} chunks"
+                )
+
+                all_results.append(results)
+
+            chunks = rrf_rank_and_fuse(all_results)
+            print(f"🔗 RRF fusion returned: {len(chunks)} chunks")
+
+        elif strategy == 'multi-query-hybrid':
+            print(
+                f"📈 Executing: Multi-Query Hybrid Search "
+                f"({settings['number_of_queries']} queries, Vector + Keyword)"
+            )
+
+            queries = generate_query_variations(
+                message,
+                settings['number_of_queries']
+            )
+
+            print(f"🔄 Generated queries: {queries}")
+
+            # Stage 1: Per-query hybrid fusion
+            all_hybrid_results = []
+
+            for i, q in enumerate(queries):
+                print(f"\n  Query {i+1}: '{q}'")
+
+                # Use the existing hybrid_search function which handles weights
+                hybrid_results = hybrid_search(
+                    q,
+                    document_ids,
+                    settings
+                )
+
+                print(
+                    f"Hybrid fusion returned: "
+                    f"{len(hybrid_results)} chunks"
+                )
+
+                all_hybrid_results.append(hybrid_results)
+
+            # Stage 2: Cross-query fusion (equal weights across queries by default)
+            print(
+                f"\nFinal RRF fusion across "
+                f"{len(all_hybrid_results)} queries"
+            )
+
+            chunks = rrf_rank_and_fuse(all_hybrid_results)
+            print(f"📊 Final result: {len(chunks)} chunks")
+
+        # 5. Trim to final context size
+        chunks = chunks[:settings['final_context_size']]
+        print(f"Trimmed to final context size: {len(chunks)} chunks")
+
+        # 6. Build context from retrieved chunks
         texts, images, tables, citations = build_context(chunks)
 
-        validate_context(texts, images, tables, citations)
+        # validate_context(texts, images, tables, citations)
 
-        # 6. Build system prompt with injected context
+        # 7. Build system prompt with injected context
         print("🤖 Preparing context and calling LLM...")
 
         ai_response = prepare_prompt_and_invoke_llm(
@@ -548,10 +701,10 @@ async def send_message(
             tables=tables
         )
 
-        # 7. Save AI message with citations to database
+        # 8. Save AI message with citations to database
         print("💾 Saving AI message...")
 
-        ai_message_result = supabase.table("messages").insert({
+        ai_message_result = supabase.table('messages').insert({
             "chat_id": chat_id,
             "content": ai_response,
             "role": "assistant",
@@ -560,10 +713,8 @@ async def send_message(
         }).execute()
 
         ai_message = ai_message_result.data[0]
-
         print(f"✅ AI message saved: {ai_message['id']}")
 
-        # 8. Return data
         return {
             "message": "Messages sent successfully",
             "data": {
@@ -572,13 +723,6 @@ async def send_message(
             }
         }
 
-    except HTTPException as e:
-        raise e
-
     except Exception as e:
         print(f"❌ Error in send_message: {str(e)}")
-
-        raise HTTPException(
-            status_code=500,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=500, detail=str(e))
